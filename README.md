@@ -208,6 +208,7 @@ Android/app/src/main/java/com/audiobridge/
 
 protocol.md               wire format
 PRIVACY.md                privacy policy
+LICENSE                   MIT licence
 docs/play-store.md        what is left to do before a Google Play release
 fastlane/                 Google Play listing text
 ```
@@ -219,4 +220,7 @@ fastlane/                 Google Play listing text
 - Bluetooth sound quality depends on the codec your headphones negotiate with the phone.
 - If the PC app is killed (not closed) while it has the PC's speakers muted, they stay muted:
   unmute them in Windows.
-- No licence has been chosen for the code yet.
+
+## Licence
+
+[MIT](LICENSE).
