@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Simple headphone silhouette -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,20 C38.5,20 26,32.5 26,48 L26,62 C26,64.2 27.8,66 30,66 L34,66 C36.2,66 38,64.2 38,62 L38,52 C38,49.8 36.2,48 34,48 L32,48 C32,36.4 41.4,27 54,27 C66.6,27 76,36.4 76,48 L74,48 C71.8,48 70,49.8 70,52 L70,62 C70,64.2 71.8,66 74,66 L78,66 C80.2,66 82,64.2 82,62 L82,48 C82,32.5 69.5,20 54,20 Z" />
+</vector>

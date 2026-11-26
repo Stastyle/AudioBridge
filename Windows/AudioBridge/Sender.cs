@@ -1,333 +1,427 @@
 using System;
 using System.Buffers.Binary;
+using System.Diagnostics;
+using System.IO;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Threading;
-using System.Threading.Tasks;
 
 namespace AudioBridge
 {
+    /// <summary>Where a Sender or Receiver currently stands.</summary>
+    public enum LinkState
+    {
+        /// <summary>Not connected yet (or connection lost) and still trying.</summary>
+        Waiting,
+        /// <summary>Connected; audio is flowing.</summary>
+        Connected,
+    }
+
     /// <summary>
-    /// Captures PC audio via WASAPI loopback and streams encoded packets to the phone over TCP.
-    /// Each packet is prefixed with a 4-byte LE length so the receiver can frame the stream.
+    /// PC → phone. Captures this PC's sound (WASAPI loopback) and streams it, encrypted, to the
+    /// paired phone over TCP. Keeps retrying until stopped, so the phone can come and go.
     /// </summary>
     public sealed class Sender : IDisposable
     {
-        private readonly string _host;
-        private readonly int    _port;
+        private const int ConnectTimeoutMs = 5000;
+        private const int RetryDelayMs     = 2000;
+
+        /// <summary>
+        /// How long silence is streamed after the PC goes quiet (see KeepAwakeLoop). Windows
+        /// captures nothing while nothing plays, so without it the phone's audio path and the
+        /// Bluetooth link to the headphones fall asleep, and waking them swallows the first
+        /// second of the next sound (a short notification can vanish completely).
+        /// </summary>
+        private const int KeepAwakeMs = 60_000;
+
+        private readonly Identity _identity;
+        private readonly object _targetLock = new();
+        private readonly object _connLock   = new();
+        private readonly object _sendLock   = new(); // two threads send: capture and keep-awake
+        private string _host;
+        private int    _port;
+
         private WasapiLoopback? _loopback;
         private TcpClient?      _client;
         private NetworkStream?  _stream;
         private uint            _seq;
         private volatile bool   _active;
         private volatile bool   _stopRequested;
+        private float           _gain = 1f;
 
-        // v2 crypto state (set after successful handshake in ConnectOnce)
+        // Session keys, set by the handshake before any audio is sent.
         private byte[]? _aesKey;
         private byte[]? _baseNonce;
 
-        // Set to false if the local platform cannot generate X25519 keys (some Insider Windows builds)
-        private bool _encryptionEnabled = true;
+        private long _lastSoundTicks;          // Environment.TickCount64 when something audible was last captured
+        private long _lastCaptureTicks;        // ... when Windows last delivered anything, audible or not
+        private int  _lastSampleRate = 48000;
+        private int  _lastChannels   = 2;
 
-        // Step 23: reconnect constants (not user-configurable per YAGNI/plan)
-        private const int MaxRetries = 5;
-        private const int ReconnectDelayMs = 2000;
+        /// <summary>Raised on a background thread. The string is a human-readable detail.</summary>
+        public event Action<LinkState, string>? OnState;
 
-        public event Action<string>? OnStatus;
+        /// <summary>Technical details for the log (background thread).</summary>
+        public event Action<string>? OnLog;
 
-        public Sender(string host, int port)
+        /// <summary>Applied when Start() is called. No effect when VB-Cable is in use.</summary>
+        public bool MuteSpeakers { get; set; } = true;
+
+        public bool   UsingVbCable            => _loopback?.IsUsingVbCable ?? false;
+        public string PreviousDefaultRenderId => _loopback?.PreviousDefaultRenderId ?? "";
+
+        public Sender(string host, int port, Identity identity)
         {
-            _host = host;
+            _host = host ?? "";
             _port = port;
+            _identity = identity;
         }
 
-        /// <summary>Connects to the phone and starts WASAPI capture. Wraps connect in retry loop (Step 23).
-        /// On initial failure or disconnect detected in SendPcm, auto-retries up to MaxRetries with 2s backoff.
-        /// Emits "Reconnecting… (attempt X/5)" and final "Could not reconnect — press Start to try again."
-        /// Loopback is started early so capture continues during reconnects (send resumes on success).
+        /// <summary>
+        /// Changes where to connect. Takes effect on the next attempt, so it can be called while
+        /// the sender is still looking for the phone (e.g. when discovery finds it).
+        /// </summary>
+        public void SetTarget(string host, int port)
+        {
+            lock (_targetLock)
+            {
+                _host = host ?? "";
+                _port = port;
+            }
+        }
+
+        public float GainMultiplier
+        {
+            get => _gain;
+            set
+            {
+                _gain = Math.Clamp(value, 0f, 1f);
+                var lb = _loopback;
+                if (lb != null) lb.GainMultiplier = _gain;
+            }
+        }
+
+        public void SetSpeakersMuted(bool muted) => _loopback?.SetSpeakersEnabled(!muted);
+
+        /// <summary>
+        /// Starts capturing and begins connecting in the background.
+        /// Throws if this PC's audio cannot be captured. Call from a background thread.
         /// </summary>
         public void Start()
         {
             _stopRequested = false;
             _seq = 0;
 
-            OnStatus?.Invoke($"Connecting to {_host}:{_port}…");
+            var loopback = new WasapiLoopback
+            {
+                GainMultiplier      = _gain,
+                MuteSpeakersOnStart = MuteSpeakers,
+            };
+            loopback.OnStatus += msg => OnLog?.Invoke(msg);
+            loopback.OnPcm16  += SendPcm;
+            try
+            {
+                loopback.Start();
+            }
+            catch
+            {
+                loopback.Dispose(); // restores speakers / default device if they were already changed
+                throw;
+            }
+            _loopback = loopback;
 
-            // Create/start loopback early (before/during connect attempts). SendPcm will gate on _active.
-            // This keeps PC audio capture alive across reconnect attempts (no drop of source).
-            _loopback = new WasapiLoopback();
-            // Wire WasapiLoopback's OnStatus (for format diagnostics etc.) through to our OnStatus
-            // so the UI (Form1) receives "Format: ..." lines emitted from StartCapture.
-            _loopback.OnStatus += msg => OnStatus?.Invoke(msg);
-            _loopback.OnPcm16 += SendPcm;
-            _loopback.Start();
-
-            AttemptConnectLoop(isInitial: true);
+            StartConnectThread();
+            new Thread(KeepAwakeLoop) { IsBackground = true, Name = "SenderKeepAwake" }.Start();
         }
 
-        private void AttemptConnectLoop(bool isInitial)
+        private void StartConnectThread()
         {
-            Exception? lastEx = null;
-            for (int attempt = 1; attempt <= MaxRetries; attempt++)
+            new Thread(ConnectLoop) { IsBackground = true, Name = "SenderConnect" }.Start();
+        }
+
+        private void ConnectLoop()
+        {
+            bool saidNoTarget = false;
+
+            while (!_stopRequested)
             {
-                if (_stopRequested) return;
+                string host;
+                int port;
+                lock (_targetLock) { host = _host; port = _port; }
+
+                if (string.IsNullOrWhiteSpace(host))
+                {
+                    if (!saidNoTarget)
+                    {
+                        saidNoTarget = true;
+                        OnState?.Invoke(LinkState.Waiting, "");
+                    }
+                    SleepUnlessStopped(500);
+                    continue;
+                }
 
                 try
                 {
-                    if (attempt > 1 || !isInitial)
-                    {
-                        string reconnectMsg = $"Reconnecting… (attempt {attempt}/{MaxRetries})";
-                        if (lastEx != null) reconnectMsg += $" — {lastEx.Message}";
-                        OnStatus?.Invoke(reconnectMsg);
-                        Thread.Sleep(ReconnectDelayMs);
-                        if (_stopRequested) return;
-                    }
+                    ConnectOnce(host, port);
+                    if (_stopRequested) { CleanupConnection(); return; }
 
-                    ConnectOnce();
-
-                    string routeLabel = _loopback!.IsUsingVbCable ? "  |  via VB-Cable" : "";
-                    string encLabel = _encryptionEnabled ? "" : "  |  UNENCRYPTED (platform limitation)";
-                    OnStatus?.Invoke($"Streaming → {_host}:{_port}  |  {_loopback.SampleRate} Hz  {_loopback.Channels}ch{routeLabel}{encLabel}");
-                    return; // success for this attempt; streaming will continue until SendPcm error or Stop
+                    var lb = _loopback;
+                    string route = lb != null && lb.IsUsingVbCable ? ", via VB-Cable" : "";
+                    OnLog?.Invoke($"Connected to {host}:{port}. {lb?.SampleRate} Hz, {lb?.Channels} ch, encrypted{route}.");
+                    OnState?.Invoke(LinkState.Connected, host);
+                    return; // SendPcm takes it from here, and restarts this loop if the link drops
                 }
                 catch (Exception ex)
                 {
-                    lastEx = ex;
                     CleanupConnection();
-                    if (attempt == MaxRetries)
-                    {
-                        // Final failure after all retries (initial or post-disconnect). Stop capture.
-                        _loopback?.Stop();
-                        _loopback?.Dispose();
-                        _loopback = null;
-                        OnStatus?.Invoke($"Could not reconnect — {ex.Message}. Press Start to try again.");
-                        return; // do not throw; status handler in Form1 will clean UI state + re-enable Start
-                    }
-                    // else: loop will show reconnect status (with error) + sleep on next iteration
+                    if (_stopRequested) return;
+                    OnLog?.Invoke($"Could not connect to {host}:{port}: {ex.Message}");
+                    OnState?.Invoke(LinkState.Waiting, DescribeFailure(ex, host));
+                    SleepUnlessStopped(RetryDelayMs);
                 }
             }
         }
 
-        private void ConnectOnce()
+        private static string DescribeFailure(Exception ex, string host)
         {
-            _client = new TcpClient { NoDelay = true };  // disable Nagle — every 10 ms packet must go out immediately
-            var connectTask = _client.ConnectAsync(_host, _port);
-            if (!connectTask.Wait(TimeSpan.FromSeconds(8)))
-                throw new TimeoutException($"No response from {_host}:{_port} within 8 s. Make sure AudioBridge is listening on the phone.");
-
-            _stream = _client.GetStream();
-
-            // ===== v2 Handshake (client side): send first, receive reply, derive keys =====
-            // Per protocol.md + plan Step 27: raw 34B (LE type 0x0001 + 32B X25519 pub), no length prefix.
-            // Must complete before _active and before any audio packets.
-            PerformClientHandshake();
-
-            _active = true;
+            if (ex is WrongDeviceException)
+                return $"The device at {host} is not your paired phone.";
+            if (ex is NotPairedException)
+                return "Your phone no longer recognises this PC. Pair them again (Connection details → Pair a different phone).";
+            if (ex is SocketException { SocketErrorCode: SocketError.ConnectionRefused })
+                return $"Found {host}, but the phone app isn't waiting for PC sound yet.";
+            if (ex is TimeoutException or SocketException)
+                return $"No answer from {host}. Are the phone and this PC on the same Wi‑Fi?";
+            if (ex is CryptographicException or IOException)
+                return $"{host} answered, but it isn't a current AudioBridge. Update the app on the phone.";
+            return ex.Message;
         }
 
-        private void PerformClientHandshake()
+        private void SleepUnlessStopped(int ms)
         {
-            if (_stream == null) throw new InvalidOperationException("No stream for handshake");
+            for (int waited = 0; waited < ms && !_stopRequested; waited += 100)
+                Thread.Sleep(100);
+        }
 
-            byte[]? myPub = null;
-            ECDiffieHellman? myEcdh = null;
+        private void ConnectOnce(string host, int port)
+        {
+            var client = new TcpClient { NoDelay = true }; // every ~10 ms packet must leave immediately
+            _client = client;
 
+            var connectTask = client.ConnectAsync(host, port);
             try
             {
-                (myPub, myEcdh) = AudioPacket.GenerateX25519KeyPair();
+                if (!connectTask.Wait(ConnectTimeoutMs))
+                    throw new TimeoutException($"No response from {host}:{port}.");
             }
-            catch (Exception ex)
+            catch (AggregateException ae) when (ae.InnerException != null)
             {
-                if (IsPlatformX25519NotSupported(ex))
-                {
-                    // This specific Windows build (e.g. Insider 26200) does not support the X25519 curve in its CNG provider.
-                    // Fall back to plaintext mode so the connection can still be established.
-                    _encryptionEnabled = false;
-                    myPub = null;
-                    myEcdh = null;
-                }
-                else
-                {
-                    // Do not mask the detailed diagnostic message.
-                    throw new CryptographicException("X25519 keypair generation failed: " + ex.Message, ex);
-                }
+                throw ae.InnerException;
             }
 
-            if (_encryptionEnabled && myPub != null && myEcdh != null)
-            {
-                try
-                {
-                    // Send: 2B LE type (0x0001) + 32B pub  (fixed, no len prefix)
-                    Span<byte> hsOut = stackalloc byte[34];
-                    BinaryPrimitives.WriteUInt16LittleEndian(hsOut, 0x0001);
-                    myPub.CopyTo(hsOut.Slice(2));
-                    _stream.Write(hsOut);
+            // A phone that silently drops off Wi-Fi must not freeze the capture thread for long.
+            client.SendTimeout    = 3000;
+            client.ReceiveTimeout = 5000;
 
-                    // Receive exactly 34B reply from server
-                    byte[] hsIn = new byte[34];
-                    if (!ReadExact(hsIn, 34))
-                        throw new IOException("Handshake reply truncated (possible v1 server or network issue)");
+            var stream = client.GetStream();
+            (_aesKey, _baseNonce) = Handshake.Client(stream, _identity);
 
-                    ushort replyType = BinaryPrimitives.ReadUInt16LittleEndian(hsIn);
-                    if (replyType != 0x0001)
-                    {
-                        if (hsIn.Length >= 3 && hsIn[0] == 0xCD && hsIn[1] == 0xAB && hsIn[2] == 0x01)
-                            throw new CryptographicException("Incompatible v1 server detected during handshake — use updated AudioBridge on both sides");
-                        throw new CryptographicException($"Invalid handshake reply type 0x{replyType:X4} (expected 0x0001)");
-                    }
+            client.ReceiveTimeout = 0;
+            NetUtil.EnableFastKeepAlive(client.Client);
 
-                    byte[] peerPub = new byte[32];
-                    Array.Copy(hsIn, 2, peerPub, 0, 32);
+            _stream = stream;
+            // Treat connecting as "sound just now": the link is kept awake for the first minute,
+            // so the very first sound after pressing the button isn't clipped either.
+            Volatile.Write(ref _lastSoundTicks, Environment.TickCount64);
+            _active = true;
 
-                    byte[] shared = AudioPacket.DeriveX25519Shared(myEcdh, peerPub);
-                    (_aesKey, _baseNonce) = AudioPacket.DeriveSessionKeys(shared);
-                }
-                finally
-                {
-                    myEcdh?.Dispose();
-                }
-            }
-            else
-            {
-                // Plaintext fallback: send 0x0000 marker (no crypto)
-                Span<byte> hsOut = stackalloc byte[34];
-                BinaryPrimitives.WriteUInt16LittleEndian(hsOut, 0x0000);
-                _stream.Write(hsOut);
-
-                byte[] hsIn = new byte[34];
-                if (!ReadExact(hsIn, 34))
-                    throw new IOException("Handshake reply truncated");
-
-                _aesKey = null;
-                _baseNonce = null;
-            }
+            // The phone never sends anything after the handshake, so a read only returns when the
+            // connection ends. Without this, a phone that leaves while the PC is silent would go
+            // unnoticed once the keep-awake minute is over (nothing is sent, so no send can fail).
+            new Thread(() => WatchForClose(client, stream)) { IsBackground = true, Name = "SenderWatch" }.Start();
         }
 
-        private static bool IsPlatformX25519NotSupported(Exception ex)
+        private void WatchForClose(TcpClient client, NetworkStream stream)
         {
-            string combined = (ex.Message + " " + (ex.InnerException?.Message ?? "")).ToLowerInvariant();
-            return combined.Contains("not valid for this platform") ||
-                   (combined.Contains("x25519") && combined.Contains("platform")) ||
-                   (combined.Contains("curve") && combined.Contains("not valid"));
+            try
+            {
+                var buf = new byte[16];
+                while (stream.Read(buf, 0, buf.Length) > 0) { }
+            }
+            catch { /* closed or reset */ }
+            HandleConnectionLost(client, "The phone closed the connection.");
         }
 
-        private bool ReadExact(byte[] buf, int count)
+        /// <summary>Called by whichever notices first: a sending thread (send failed) or the watcher.</summary>
+        private void HandleConnectionLost(TcpClient? client, string reason)
         {
-            int offset = 0;
-            while (offset < count)
+            lock (_connLock)
             {
-                int n = _stream!.Read(buf, offset, count - offset);
-                if (n <= 0) return false;
-                offset += n;
+                if (client == null || !_active || !ReferenceEquals(_client, client)) return; // already handled
+                CleanupConnection();
             }
-            return true;
+            if (_stopRequested) return;
+
+            OnLog?.Invoke(reason);
+            OnState?.Invoke(LinkState.Waiting, "The connection to the phone dropped. Reconnecting…");
+            StartConnectThread();
         }
 
         private void CleanupConnection()
         {
             _active = false;
-            _aesKey = null;
-            _baseNonce = null;
             try { _stream?.Close(); } catch { }
             try { _client?.Close(); } catch { }
-            _stream = null;
-            _client = null;
+            _stream    = null;
+            _client    = null;
+            _aesKey    = null;
+            _baseNonce = null;
         }
 
+        /// <summary>Called on the capture thread for every chunk of captured audio.</summary>
         private void SendPcm(byte[] pcm16, int sampleRate, int channels)
         {
-            if (!_active || _stream == null) return;
+            _lastSampleRate = sampleRate;
+            _lastChannels   = channels;
+            long now = Environment.TickCount64;
+            Volatile.Write(ref _lastCaptureTicks, now);
+
+            if (IsAudible(pcm16))
+                Volatile.Write(ref _lastSoundTicks, now);
+            else if (now - Volatile.Read(ref _lastSoundTicks) > KeepAwakeMs)
+                return; // an app is holding the sound device open but playing nothing: let the link sleep
+
+            SendPacket(pcm16, sampleRate, channels);
+        }
+
+        /// <summary>False for digital silence (and for noise far too quiet to hear, about -70 dB).</summary>
+        private static bool IsAudible(byte[] pcm16)
+        {
+            for (int i = 0; i + 1 < pcm16.Length; i += 2)
+            {
+                int sample = (short)(pcm16[i] | (pcm16[i + 1] << 8));
+                if (sample > 8 || sample < -8) return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// While nothing is playing, Windows usually hands the capture nothing at all. For
+        /// KeepAwakeMs after the last audible sound this thread sends silence instead, so the phone
+        /// keeps "playing" and the next sound starts instantly. After that the link is allowed to
+        /// fall asleep (SendPcm likewise stops forwarding captured silence after that minute).
+        /// </summary>
+        private void KeepAwakeLoop()
+        {
+            const double PacketMs = 10.0;
+            // Slightly faster than real time: the phone's buffer then stays full during the
+            // silence (it discards the surplus), ready to absorb network jitter when sound resumes.
+            const double PeriodMs = 9.9;
+            const int    QuietMs  = 30; // no captured audio for this long = the PC went silent
+
+            var clock = Stopwatch.StartNew();
+            double nextMs = 0;
+
+            while (!_stopRequested)
+            {
+                Thread.Sleep(5);
+
+                long ticks = Environment.TickCount64;
+                long quietFor   = ticks - Volatile.Read(ref _lastSoundTicks);
+                long nothingFor = ticks - Volatile.Read(ref _lastCaptureTicks);
+                double now = clock.Elapsed.TotalMilliseconds;
+                // Windows delivers nothing at all (as opposed to captured silence, which SendPcm
+                // forwards itself), and the last audible sound was less than a minute ago.
+                bool sendSilence = _active && nothingFor >= QuietMs && quietFor <= KeepAwakeMs;
+                if (!sendSilence)
+                {
+                    nextMs = now; // the schedule starts when silence does
+                    continue;
+                }
+                if (now - nextMs > 200) nextMs = now; // fell far behind (PC was busy): don't burst
+
+                while (nextMs <= now && !_stopRequested)
+                {
+                    int rate = _lastSampleRate, channels = _lastChannels;
+                    SendPacket(new byte[(int)(rate * PacketMs / 1000) * channels * 2], rate, channels);
+                    nextMs += PeriodMs;
+                }
+            }
+        }
+
+        private void SendPacket(byte[] pcm16, int sampleRate, int channels)
+        {
+            if (!_active) return;
+            TcpClient? client = null;
             try
             {
-                uint seq = _seq++;
-                var pkt = new AudioPacket
+                lock (_sendLock)
                 {
-                    Direction     = Direction.PcToPhone,
-                    Quality       = QualityMode.Music,
-                    Seq           = seq,
-                    Timestamp     = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L,
-                    SampleRate    = (ushort)sampleRate,
-                    Channels      = (byte)channels,
-                    BitsPerSample = 16,
-                    Payload       = pcm16,
-                };
+                    client = _client;
+                    var stream = _stream;
+                    var key    = _aesKey;
+                    var nonce  = _baseNonce;
+                    if (stream == null || key == null || nonce == null) return;
 
-                if (_encryptionEnabled && _aesKey != null && _baseNonce != null)
-                {
-                    // v2 encrypted path
+                    uint seq = _seq++;
+                    var pkt = new AudioPacket
+                    {
+                        Direction     = Direction.PcToPhone,
+                        Quality       = QualityMode.Music,
+                        Seq           = seq,
+                        Timestamp     = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L,
+                        SampleRate    = (ushort)sampleRate,
+                        Channels      = (byte)channels,
+                        BitsPerSample = 16,
+                        Payload       = pcm16,
+                    };
+
                     byte[] header24 = AudioPacket.BuildHeaderV2(pkt);
-                    var (ct, tag) = AudioPacket.EncryptPayload(_aesKey, _baseNonce, seq, pcm16, header24);
+                    var (ct, tag) = AudioPacket.EncryptPayload(key, nonce, seq, pcm16, header24);
 
-                    byte[] wirePacket = new byte[24 + ct.Length + 16];
-                    Array.Copy(header24, 0, wirePacket, 0, 24);
-                    Array.Copy(ct, 0, wirePacket, 24, ct.Length);
-                    Array.Copy(tag, 0, wirePacket, 24 + ct.Length, 16);
+                    // Wire: [4-byte LE length][24-byte header][ciphertext][16-byte GCM tag]
+                    int packetLen = 24 + ct.Length + 16;
+                    byte[] wire = new byte[4 + packetLen];
+                    BinaryPrimitives.WriteInt32LittleEndian(wire, packetLen);
+                    Buffer.BlockCopy(header24, 0, wire, 4, 24);
+                    Buffer.BlockCopy(ct, 0, wire, 28, ct.Length);
+                    Buffer.BlockCopy(tag, 0, wire, 28 + ct.Length, 16);
 
-                    Span<byte> lenBuf = stackalloc byte[4];
-                    lenBuf[0] = (byte)( wirePacket.Length        & 0xFF);
-                    lenBuf[1] = (byte)((wirePacket.Length >>  8) & 0xFF);
-                    lenBuf[2] = (byte)((wirePacket.Length >> 16) & 0xFF);
-                    lenBuf[3] = (byte)((wirePacket.Length >> 24) & 0xFF);
-
-                    lock (_stream)
-                    {
-                        _stream.Write(lenBuf);
-                        _stream.Write(wirePacket, 0, wirePacket.Length);
-                    }
-                }
-                else
-                {
-                    // Plaintext fallback (platform does not support X25519)
-                    byte[] clearPacket = AudioPacket.Encode(pkt); // v2 header + payload, no crypto
-
-                    Span<byte> lenBuf = stackalloc byte[4];
-                    BinaryPrimitives.WriteInt32LittleEndian(lenBuf, clearPacket.Length);
-
-                    lock (_stream)
-                    {
-                        _stream.Write(lenBuf);
-                        _stream.Write(clearPacket, 0, clearPacket.Length);
-                    }
+                    stream.Write(wire, 0, wire.Length);
                 }
             }
             catch (Exception ex)
             {
-                if (_active)
-                {
-                    _active = false;
-                    OnStatus?.Invoke($"Connection lost: {ex.Message}");
-                    CleanupConnection();
-                    if (!_stopRequested)
-                    {
-                        Task.Run(() =>
-                        {
-                            try { AttemptConnectLoop(isInitial: false); }
-                            catch { }
-                        });
-                    }
-                }
+                HandleConnectionLost(client, $"Connection lost: {ex.Message}");
             }
-        }
-
-        public bool AreSpeakersEnabled         => _loopback?.AreSpeakersEnabled ?? true;
-        public void SetSpeakersEnabled(bool e) => _loopback?.SetSpeakersEnabled(e);
-
-        public float GainMultiplier
-        {
-            get => _loopback?.GainMultiplier ?? 1f;
-            set { if (_loopback != null) _loopback.GainMultiplier = value; }
         }
 
         public void Stop()
         {
             _stopRequested = true;
             _active = false;
-            _loopback?.Stop();
-            _loopback?.Dispose();
+            var lb = _loopback;
             _loopback = null;
-            CleanupConnection();
+            lb?.Dispose(); // stops capture, restores speaker mute / default playback device
+            lock (_connLock) CleanupConnection();
         }
 
         public void Dispose() => Stop();
+    }
+
+    internal static class NetUtil
+    {
+        /// <summary>Makes TCP notice a peer that vanished (Wi-Fi off, out of range) within ~10 seconds.</summary>
+        public static void EnableFastKeepAlive(Socket socket)
+        {
+            try
+            {
+                socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+                socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 5);
+                socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 1);
+                socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 5);
+            }
+            catch { /* best effort */ }
+        }
     }
 }

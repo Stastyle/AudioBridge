@@ -1,0 +1,6 @@
+First release on Google Play (version 1.1).
+• PC sound → Phone, and Phone sound → PC
+• The PC and the phone find each other on the Wi-Fi by themselves and reconnect if the connection drops
+• One-time pairing with a code, so your phone and PC only work with each other
+• Choose the direction on either device; the other one follows
+• Sound is encrypted between the two devices

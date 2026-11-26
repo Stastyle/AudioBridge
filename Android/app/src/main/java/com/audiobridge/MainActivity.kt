@@ -1,113 +1,224 @@
 package com.audiobridge
 
+import android.Manifest
 import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.pm.PackageManager
 import android.media.AudioDeviceInfo
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Speaker
-import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 
+// Same wording as the Windows app, so each side's instructions can name the other side's button.
+private const val TO_PHONE_TITLE = "PC sound → Phone"
+private const val FROM_PHONE_TITLE = "Phone sound → PC"
+private const val PRIVACY_URL = "https://github.com/Stastyle/AudioBridge/blob/main/PRIVACY.md"
+
+/**
+ * The only screen: two big choices, one Stop button, and a status line that always says what
+ * is happening and what to do next. All real state lives in [AudioBridgeService], so the
+ * screen shows the truth even after it was closed and reopened while sound kept playing.
+ */
 class MainActivity : ComponentActivity() {
 
-    private var service: AudioBridgeService? = null
+    private var service by mutableStateOf<AudioBridgeService?>(null)
+    private var bridgeState by mutableStateOf(BridgeState())
+    private var showSendExplainer by mutableStateOf(false)
+    private var showForgetConfirm by mutableStateOf(false)
+    private var routeVersion by mutableIntStateOf(0) // bumped to re-read the output device list
+
+    /** True while the capture being set up only follows a choice made on the PC. */
+    private var sendFollowsPc = false
+
+    private val stateListener: (BridgeState) -> Unit = { s ->
+        bridgeState = s
+        if (s.sendRequested) {
+            // "Phone sound → PC" was chosen on the PC. Android wants the consent given here.
+            service?.takeSendRequest()
+            startSend(followsPc = true)
+        }
+    }
+
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
-            service = (binder as AudioBridgeService.LocalBinder).getService()
-            service?.addStatusListener(statusListener)
-            _status.value = service?.statusText ?: "Idle"
+            val s = (binder as AudioBridgeService.LocalBinder).getService()
+            service = s
+            s.addStateListener(stateListener)
         }
+
         override fun onServiceDisconnected(name: ComponentName) {
-            service?.removeStatusListener(statusListener)
+            service?.removeStateListener(stateListener)
             service = null
         }
     }
 
-    private val _status = mutableStateOf("Idle")
-    private val _listening = mutableStateOf(false)
-    private val _sending = mutableStateOf(false)
-    private val _targetIp = mutableStateOf("192.168.1.100") // placeholder for Send-to-PC target (PC listener IP); edit for test / future QR
+    private val notificationPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { /* optional; nothing to do */ }
 
-    private val statusListener: (String) -> Unit = { msg ->
-        _status.value = msg
-        // Derive active state from status for safety, but explicit _listening/_sending control the UI toggle.
-        val idleish = (msg == "Idle" || msg.contains("denied") || msg.contains("cancelled") || msg.contains("stopped") || msg.contains("error"))
-        if (idleish) {
-            _listening.value = false
-            _sending.value = false
+    private val audioPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) askCaptureConsent()
+            else {
+                service?.declineSend()
+                service?.reportProblem(
+                    "Android only lets an app capture the phone's sound with the “Record audio” permission. " +
+                        "AudioBridge never uses the microphone. Allow it and tap “$FROM_PHONE_TITLE” again."
+                )
+            }
         }
-    }
 
-    // MediaProjection consent launcher (per answered design: modern registerForActivityResult in Compose Activity).
-    // On success, forward resultCode + data Intent + target host via startService extras to service (which owns Sender).
-    private val captureLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            val target = _targetIp.value.trim().ifBlank { "192.168.1.100" }
-            val svcIntent = Intent(this, AudioBridgeService::class.java)
-                .setAction(AudioBridgeService.ACTION_START_SEND)
-                .putExtra(AudioBridgeService.EXTRA_RESULT_CODE, result.resultCode)
-                .putExtra(AudioBridgeService.EXTRA_PROJECTION_DATA, result.data)
-                .putExtra(AudioBridgeService.EXTRA_TARGET_HOST, target)
-            startService(svcIntent)
-            // Service will set sending status via onStatus; _sending already true from click handler.
-        } else {
-            _status.value = "MediaProjection consent denied — send cancelled"
-            _sending.value = false
-            _listening.value = false
+    private val captureConsent =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val data = result.data
+            if (result.resultCode == Activity.RESULT_OK && data != null) {
+                startForegroundService(
+                    Intent(this, AudioBridgeService::class.java)
+                        .setAction(AudioBridgeService.ACTION_START_SEND)
+                        .putExtra(AudioBridgeService.EXTRA_RESULT_CODE, result.resultCode)
+                        .putExtra(AudioBridgeService.EXTRA_PROJECTION_DATA, data)
+                        .putExtra(AudioBridgeService.EXTRA_FOLLOW, sendFollowsPc)
+                )
+            } else {
+                service?.declineSend()
+                service?.reportProblem("Nothing was started, because the Android prompt wasn't accepted. Tap “$FROM_PHONE_TITLE” to try again.")
+            }
         }
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         setContent {
-            MaterialTheme {
-                Surface(
-                    modifier = Modifier.fillMaxSize(),
-                    color = MaterialTheme.colorScheme.background
-                ) {
-                    val devices = service?.getAvailableOutputDevices() ?: emptyList()
-                    val currentDev = service?.getCurrentOutputDevice()
-                    val currentName = currentDev?.productName?.toString() ?: "System default"
+            AudioBridgeTheme {
+                Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                    val svc = service
+                    // Reading routeVersion here makes this block re-run after an output device was picked.
+                    val showOutputs = routeVersion >= 0 && bridgeState.mode == BridgeMode.RECEIVING
+                    val devices = if (showOutputs) svc?.getAvailableOutputDevices().orEmpty() else emptyList()
+                    val currentDevice = if (showOutputs) svc?.getCurrentOutputDevice() else null
+
                     AudioBridgeScreen(
-                        status = _status.value,
-                        listening = _listening.value,
-                        sending = _sending.value,
-                        localIp = service?.getLocalIp() ?: "—",
-                        targetIp = _targetIp.value,
-                        onTargetIpChange = { _targetIp.value = it },
-                        onStartReceive = { startListening() },
-                        onStartSend = { startSending() },
-                        onStop = { stopAll() },
-                        currentDeviceName = currentName,
-                        availableDevices = devices.mapIndexed { idx, d -> 
-                            "${d.productName} (${deviceTypeName(d.type)})" 
-                        },
-                        onDeviceSelected = { idx ->
-                            if (idx in devices.indices) service?.setOutputDevice(devices[idx])
-                        },
-                        onFollowSystemDefault = {
-                            service?.clearManualDeviceSelection()
-                        },
+                        state = bridgeState,
+                        localIp = svc?.getLocalIp(),
+                        onToPhone = { startReceive() },
+                        onFromPhone = { startSend() },
+                        onStop = { svc?.stopAll() },
+                        onPcHostChange = { svc?.setPcHost(it) },
+                        onStartPairing = { svc?.startPairing() },
+                        onCancelPairing = { svc?.stopPairing() },
+                        onForgetPcs = { showForgetConfirm = true },
+                        outputDevices = devices.map { deviceLabel(it) },
+                        currentOutputIndex = devices.indexOfFirst { it.id == currentDevice?.id },
+                        outputIsAutomatic = svc?.isOutputDeviceManual() != true,
+                        onOutputAutomatic = { svc?.clearManualDeviceSelection(); routeVersion++ },
+                        onOutputSelected = { index -> devices.getOrNull(index)?.let { svc?.setOutputDevice(it) }; routeVersion++ },
                     )
+
+                    if (showForgetConfirm) {
+                        AlertDialog(
+                            onDismissRequest = { showForgetConfirm = false },
+                            title = { Text("Forget paired PCs?") },
+                            text = {
+                                Text(
+                                    "This phone will stop working with ${bridgeState.pairedPcs.joinToString(", ")} " +
+                                        "until they are paired again."
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(onClick = {
+                                    showForgetConfirm = false
+                                    svc?.forgetPairedPcs()
+                                }) { Text("Forget") }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { showForgetConfirm = false }) { Text("Cancel") }
+                            },
+                        )
+                    }
+
+                    if (showSendExplainer) {
+                        AlertDialog(
+                            onDismissRequest = { showSendExplainer = false; svc?.declineSend() },
+                            title = { Text("One Android prompt first") },
+                            text = {
+                                Text(
+                                    "Android will now ask whether AudioBridge may “record or cast” your screen. " +
+                                        "That is the only way Android lets an app pick up the phone's sound.\n\n" +
+                                        "AudioBridge takes the sound only. Nothing on your screen and nothing " +
+                                        "from the microphone is recorded or sent."
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(onClick = {
+                                    showSendExplainer = false
+                                    getPreferences(Context.MODE_PRIVATE).edit().putBoolean(PREF_SEND_EXPLAINED, true).apply()
+                                    continueSend()
+                                }) { Text("Continue") }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { showSendExplainer = false; svc?.declineSend() }) { Text("Cancel") }
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -115,241 +226,355 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        val intent = Intent(this, AudioBridgeService::class.java)
-        startForegroundService(intent)
-        bindService(intent, connection, Context.BIND_AUTO_CREATE)
+        // Bind only: the service becomes a (foreground) started service when a direction is chosen.
+        bindService(Intent(this, AudioBridgeService::class.java), connection, Context.BIND_AUTO_CREATE)
     }
 
     override fun onStop() {
         super.onStop()
-        service?.removeStatusListener(statusListener)
+        service?.removeStateListener(stateListener)
         unbindService(connection)
         service = null
     }
 
-    private fun startListening() {
-        _listening.value = true
-        _sending.value = false
-        service?.startListening()
+    // ── PC sound → Phone ──────────────────────────────────────────────────────────
+
+    private fun startReceive() {
+        if (bridgeState.mode == BridgeMode.RECEIVING) return
+        askNotificationPermissionOnce()
+        startForegroundService(
+            Intent(this, AudioBridgeService::class.java).setAction(AudioBridgeService.ACTION_START_LISTEN)
+        )
     }
 
-    private fun startSending() {
-        _sending.value = true
-        _listening.value = false
-        // Trigger standard Android audio capture consent (no screen, audio only). Result handled in captureLauncher.
-        val mgr = getSystemService(MediaProjectionManager::class.java)
-        val captureIntent = mgr.createScreenCaptureIntent()
-        captureLauncher.launch(captureIntent)
+    // ── Phone sound → PC ──────────────────────────────────────────────────────────
+
+    private fun startSend(followsPc: Boolean = false) {
+        if (bridgeState.mode == BridgeMode.SENDING) return
+        sendFollowsPc = followsPc
+        if (!getPreferences(Context.MODE_PRIVATE).getBoolean(PREF_SEND_EXPLAINED, false)) {
+            showSendExplainer = true
+            return
+        }
+        continueSend()
     }
 
-    private fun stopAll() {
-        _listening.value = false
-        _sending.value = false
-        val intent = Intent(this, AudioBridgeService::class.java)
-            .setAction(AudioBridgeService.ACTION_STOP)
-        startService(intent)
+    private fun continueSend() {
+        askNotificationPermissionOnce()
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            audioPermission.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        askCaptureConsent()
+    }
+
+    private fun askCaptureConsent() {
+        val manager = getSystemService(MediaProjectionManager::class.java)
+        val intent = if (Build.VERSION.SDK_INT >= 34) {
+            // Whole device, so Android doesn't offer "a single app" (which would capture only that app's sound).
+            manager.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+        } else {
+            manager.createScreenCaptureIntent()
+        }
+        captureConsent.launch(intent)
+    }
+
+    private fun askNotificationPermissionOnce() {
+        if (Build.VERSION.SDK_INT < 33) return
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
+        val prefs = getPreferences(Context.MODE_PRIVATE)
+        if (prefs.getBoolean(PREF_NOTIFICATIONS_ASKED, false)) return
+        prefs.edit().putBoolean(PREF_NOTIFICATIONS_ASKED, true).apply()
+        notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    private fun deviceLabel(d: AudioDeviceInfo): String {
+        val kind = when (d.type) {
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "phone speaker"
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "Bluetooth"
+            AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "wired"
+            AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET -> "USB"
+            else -> "other"
+        }
+        return "${d.productName} ($kind)"
+    }
+
+    private companion object {
+        const val PREF_SEND_EXPLAINED = "send_explained"
+        const val PREF_NOTIFICATIONS_ASKED = "notifications_asked"
     }
 }
 
 @Composable
+private fun AudioBridgeTheme(content: @Composable () -> Unit) {
+    val dark = isSystemInDarkTheme()
+    val context = LocalContext.current
+    val scheme = when {
+        Build.VERSION.SDK_INT >= 31 -> if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+        dark -> darkColorScheme()
+        else -> lightColorScheme()
+    }
+    MaterialTheme(colorScheme = scheme, content = content)
+}
+
+private val IdleColor = Color(0xFF78808A)
+private val WaitingColor = Color(0xFFD68F00)
+private val ConnectedColor = Color(0xFF1F883D)
+private val ErrorColor = Color(0xFFCF222E)
+
+@Composable
 private fun AudioBridgeScreen(
-    status: String,
-    listening: Boolean,
-    sending: Boolean,
-    localIp: String,
-    targetIp: String,
-    onTargetIpChange: (String) -> Unit,
-    onStartReceive: () -> Unit,
-    onStartSend: () -> Unit,
+    state: BridgeState,
+    localIp: String?,
+    onToPhone: () -> Unit,
+    onFromPhone: () -> Unit,
     onStop: () -> Unit,
-    currentDeviceName: String = "System default",
-    availableDevices: List<String> = emptyList(),
-    onDeviceSelected: (Int) -> Unit = {},
-    onFollowSystemDefault: () -> Unit = {},
+    onPcHostChange: (String) -> Unit,
+    onStartPairing: () -> Unit,
+    onCancelPairing: () -> Unit,
+    onForgetPcs: () -> Unit,
+    outputDevices: List<String>,
+    currentOutputIndex: Int,
+    outputIsAutomatic: Boolean,
+    onOutputAutomatic: () -> Unit,
+    onOutputSelected: (Int) -> Unit,
 ) {
+    val pcLabel = state.pcName.ifBlank { "the PC" }
+
+    val dotColor: Color
+    val headline: String
+    val detail: String
+    when {
+        state.mode == BridgeMode.RECEIVING && state.connected -> {
+            dotColor = ConnectedColor
+            headline = "PC sound is playing on this phone"
+            detail = "Use the phone's volume keys, or the volume slider in AudioBridge on the PC."
+        }
+        state.mode == BridgeMode.RECEIVING -> {
+            dotColor = WaitingColor
+            headline = "Waiting for $pcLabel…"
+            detail = (if (state.detail.isNotBlank()) state.detail + "\n" else "") +
+                "Open AudioBridge on the PC. It switches to this by itself."
+        }
+        state.mode == BridgeMode.SENDING && state.connected -> {
+            dotColor = ConnectedColor
+            headline = "This phone's sound is playing on $pcLabel"
+            detail = "Adjust the volume on the PC. Phone calls, and apps that forbid capture, are not sent."
+        }
+        state.mode == BridgeMode.SENDING -> {
+            dotColor = WaitingColor
+            headline = "Looking for $pcLabel…"
+            detail = (if (state.detail.isNotBlank()) state.detail + "\n" else "") +
+                "Open AudioBridge on the PC. It switches to this by itself."
+        }
+        state.pairingCode != null -> {
+            dotColor = WaitingColor
+            headline = "Type this code on the PC"
+            detail = "In AudioBridge on the PC, type the code below and click Pair. " +
+                "Keep this screen open. Both must be on the same Wi‑Fi."
+        }
+        state.error != null -> {
+            dotColor = ErrorColor
+            headline = "That didn't work"
+            detail = state.error
+        }
+        state.pairedPcs.isEmpty() -> {
+            dotColor = IdleColor
+            headline = "Pair with your PC"
+            detail = "This is done once. After it, this phone only ever works with your PC, " +
+                "even when other people nearby use AudioBridge too."
+        }
+        else -> {
+            dotColor = IdleColor
+            headline = "Ready"
+            detail = "Choose what you want to hear, here or on the PC. " +
+                "The other one follows by itself when AudioBridge is open on it."
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(24.dp),
-        verticalArrangement   = Arrangement.Center,
-        horizontalAlignment   = Alignment.CenterHorizontally,
+            .safeDrawingPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 24.dp),
     ) {
-        Icon(
-            imageVector          = Icons.Filled.Headphones,
-            contentDescription   = "Headphones",
-            modifier             = Modifier.size(64.dp),
-            tint                 = MaterialTheme.colorScheme.primary,
-        )
-
-        Spacer(Modifier.height(24.dp))
-
-        Text(
-            text  = "AudioBridge",
-            style = MaterialTheme.typography.headlineMedium,
-        )
-
+        Text("AudioBridge", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(8.dp))
 
-        Text(
-            text  = "Streams PC audio to your phone → Buds",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-
-        Spacer(Modifier.height(32.dp))
-
-        // ── IP card ── (stays relevant for Receive from PC / listener mode)
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                Text(
-                    text  = "This phone's IP",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    text       = localIp,
-                    fontSize   = 22.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color      = MaterialTheme.colorScheme.primary,
-                )
-                Text(
-                    text  = "Port 12345  —  enter this in the Windows app",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(14.dp).background(dotColor, CircleShape))
+            Spacer(Modifier.width(12.dp))
+            Text(headline, style = MaterialTheme.typography.headlineSmall)
         }
+        Spacer(Modifier.height(8.dp))
+        Text(detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
 
         Spacer(Modifier.height(24.dp))
 
-        // ── Status ──
-        Text(
-            text  = status,
-            style = MaterialTheme.typography.bodyMedium,
-            color = if (listening || sending) MaterialTheme.colorScheme.primary
-                    else MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-
-        Spacer(Modifier.height(16.dp))
-
-        // ── Minimal target IP for Send (phone as client). Only shown when idle.
-        // IP card above remains for receive. No QR / full discovery in this minimal wiring (per task scope).
-        if (!listening && !sending) {
-            OutlinedTextField(
-                value = targetIp,
-                onValueChange = onTargetIpChange,
-                label = { Text("PC IP (for Send to PC)") },
+        // Until a PC is paired there is nothing to start, so pairing takes the place of the choices.
+        if (state.pairingCode != null) {
+            Text(
+                text = state.pairingCode.chunked(3).joinToString(" "),
+                style = MaterialTheme.typography.displayLarge,
+                textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-                // textStyle omitted for broad compatibility (LocalTextStyle may require explicit import in some setups); monospace via fontFamily on parent if needed.
             )
+            Spacer(Modifier.height(24.dp))
+            OutlinedButton(onClick = onCancelPairing, modifier = Modifier.fillMaxWidth()) { Text("Cancel") }
             Spacer(Modifier.height(16.dp))
+            Text(
+                "If the PC says no phone is showing a code, type this address on the PC " +
+                    "(under Connection details) and click Pair again: ${localIp ?: "not connected to Wi‑Fi"}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            return@Column
+        }
+        if (state.pairedPcs.isEmpty()) {
+            Button(onClick = onStartPairing, modifier = Modifier.fillMaxWidth()) { Text("Pair with a PC") }
+            return@Column
         }
 
-        // ── Direction actions as prominent Cards (per plan/design "Big cards for Receive/Send" + "Two prominent cards").
-        // Stop works for current role. One active direction enforced in service + handlers.
-        if (!listening && !sending) {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                onClick = onStartReceive
-            ) {
-                Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Filled.Headphones, contentDescription = null)
-                    Spacer(Modifier.width(12.dp))
-                    Column {
-                        Text("Receive from PC", style = MaterialTheme.typography.titleMedium)
-                        Text("PC audio → phone → Buds (listen mode)", style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                onClick = onStartSend
-            ) {
-                Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Filled.Speaker, contentDescription = null)
-                    Spacer(Modifier.width(12.dp))
-                    Column {
-                        Text("Send to PC", style = MaterialTheme.typography.titleMedium)
-                        Text("Phone apps → PC speakers (internal audio only)", style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-            }
-        } else {
-            if (listening) {
-                // Device selection menu for Receive mode (PC audio -> Buds/speaker)
-                Spacer(Modifier.height(12.dp))
-                Text("Output device:", style = MaterialTheme.typography.labelMedium)
-                Text(currentDeviceName, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+        ModeCard(
+            icon = Icons.Filled.Headphones,
+            title = TO_PHONE_TITLE,
+            subtitle = "Hear the PC in the headphones connected to this phone",
+            selected = state.mode == BridgeMode.RECEIVING,
+            onClick = onToPhone,
+        )
+        Spacer(Modifier.height(12.dp))
+        ModeCard(
+            icon = Icons.Filled.Speaker,
+            title = FROM_PHONE_TITLE,
+            subtitle = "Hear this phone's music and videos on the PC's speakers",
+            selected = state.mode == BridgeMode.SENDING,
+            onClick = onFromPhone,
+        )
+        Spacer(Modifier.height(12.dp))
+        Button(
+            onClick = onStop,
+            enabled = state.mode != BridgeMode.IDLE,
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Stop") }
 
-                // Always offer "Follow system default" first — this makes the app use whatever
-                // the phone is currently routing media to (Buds if connected and selected in system picker,
-                // speaker otherwise). Matches "make the default system device as default".
-                Card(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                    onClick = onFollowSystemDefault
-                ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Follow system default", modifier = Modifier.weight(1f))
-                        Text("⟳", color = MaterialTheme.colorScheme.primary)
-                    }
-                }
+        Spacer(Modifier.height(24.dp))
+        HorizontalDivider()
+        Spacer(Modifier.height(16.dp))
 
-                if (availableDevices.isNotEmpty()) {
-                    Spacer(Modifier.height(8.dp))
-                    availableDevices.forEachIndexed { idx, name ->
-                        val isCurrent = name == currentDeviceName
-                        Card(
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                            onClick = { onDeviceSelected(idx) }
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(name, modifier = Modifier.weight(1f))
-                                if (isCurrent) Text("✓", color = MaterialTheme.colorScheme.primary)
-                            }
-                        }
-                    }
-                }
-                Text(
-                    "Tap a device to force it for this app's playback, or 'Follow system default' to let the phone decide (recommended when Buds are connected).",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+        if (state.mode == BridgeMode.RECEIVING) {
+            // Where the PC's sound comes out on this phone.
+            Text("Play through", style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(8.dp))
+            ChoiceRow(
+                label = "Automatic (whatever the phone is using)",
+                selected = outputIsAutomatic,
+                onClick = onOutputAutomatic,
+            )
+            outputDevices.forEachIndexed { index, name ->
+                ChoiceRow(
+                    label = name,
+                    selected = !outputIsAutomatic && index == currentOutputIndex,
+                    onClick = { onOutputSelected(index) },
                 )
             }
-
-            Card(
+            Spacer(Modifier.height(16.dp))
+            Text(
+                "If the PC doesn't find this phone by itself, type this address in AudioBridge on the PC " +
+                    "(under Connection details): ${localIp ?: "not connected to Wi‑Fi"}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            // Where "Phone sound → PC" connects to. Normally filled in by discovery.
+            var pcAddress by remember(state.pcHost) { mutableStateOf(state.pcHost) }
+            OutlinedTextField(
+                value = pcAddress,
+                onValueChange = {
+                    pcAddress = it
+                    onPcHostChange(it)
+                },
+                label = { Text("PC address") },
+                placeholder = { Text("found automatically") },
+                supportingText = {
+                    Text(
+                        if (state.pcName.isNotBlank()) "Found by itself: ${state.pcName}. You only need to type an address if the PC isn't found."
+                        else "You only need to type this if the PC isn't found by itself. AudioBridge on the PC shows its address under Connection details."
+                    )
+                },
+                singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
-                onClick = onStop
-            ) {
-                Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Filled.Stop, contentDescription = null)
-                    Spacer(Modifier.width(12.dp))
-                    Column {
-                        Text("Stop", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            text = if (listening) "Stop receiving (PC→phone)" else "Stop sending (phone→PC)",
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
-                }
+            )
+        }
+
+        if (state.mode == BridgeMode.IDLE) {
+            Spacer(Modifier.height(16.dp))
+            Text(
+                "Paired with: ${state.pairedPcs.joinToString(", ")}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row {
+                TextButton(onClick = onStartPairing) { Text("Pair with another PC") }
+                Spacer(Modifier.width(8.dp))
+                TextButton(onClick = onForgetPcs) { Text("Forget paired PCs") }
+            }
+            val uriHandler = LocalUriHandler.current
+            TextButton(onClick = { runCatching { uriHandler.openUri(PRIVACY_URL) } }) { Text("Privacy policy") }
+        }
+    }
+}
+
+@Composable
+private fun ModeCard(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    Card(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = if (selected) scheme.primaryContainer else scheme.surfaceVariant,
+        ),
+        border = if (selected) BorderStroke(2.dp, scheme.primary) else null,
+    ) {
+        Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                modifier = Modifier.size(32.dp),
+                tint = if (selected) scheme.primary else scheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.width(16.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleMedium)
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+            }
+            if (selected) {
+                Spacer(Modifier.width(8.dp))
+                Icon(Icons.Filled.Check, contentDescription = "On", tint = scheme.primary)
             }
         }
     }
 }
 
-private fun deviceTypeName(type: Int): String = when (type) {
-    android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "Speaker"
-    android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "Bluetooth (Buds)"
-    android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET -> "Wired headset"
-    android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "Wired headphones"
-    android.media.AudioDeviceInfo.TYPE_USB_DEVICE -> "USB"
-    android.media.AudioDeviceInfo.TYPE_USB_HEADSET -> "USB headset"
-    else -> "Device $type"
+@Composable
+private fun ChoiceRow(label: String, selected: Boolean, onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Card(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = if (selected) scheme.primaryContainer else scheme.surfaceVariant,
+        ),
+    ) {
+        Row(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(label, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+            if (selected) Icon(Icons.Filled.Check, contentDescription = "Selected", tint = scheme.primary)
+        }
+    }
 }

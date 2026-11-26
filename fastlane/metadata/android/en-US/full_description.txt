@@ -1,0 +1,43 @@
+AudioBridge sends sound between a Windows PC and your Android phone over your own Wi-Fi.
+
+• PC sound → Phone: everything the PC plays is heard on the phone, through whatever is connected to it: Bluetooth earbuds, wired headphones or the phone speaker.
+• Phone sound → PC: the phone's music, videos and games are heard on the PC's speakers.
+
+YOU ALSO NEED THE PC APP
+AudioBridge is two apps that work together: this one, and a companion app for Windows. Without the Windows app this app does nothing. Get the Windows app here:
+https://github.com/Stastyle/AudioBridge/releases/latest
+
+HOW TO USE IT
+1. Put the PC and the phone on the same Wi-Fi network.
+2. Open AudioBridge on both.
+3. The first time, pair them: the phone shows a 6-digit code and you type it on the PC.
+4. Choose "PC sound → Phone" or "Phone sound → PC" on either device. The other one switches by itself.
+
+The two devices find each other on the network, connect, and reconnect by themselves if the connection drops. Stop on either side stops both. The session keeps running with the screen off; a notification shows that it is active and has a Stop button.
+
+Once paired, your phone and your PC only work with each other, even when other people on the same network use AudioBridge too.
+
+If they do not find each other (guest Wi-Fi networks and some routers block this), you can type the address shown by the other device instead.
+
+GOOD TO KNOW
+• One direction at a time.
+• PC sound → Phone arrives a little late: about 0.2–0.3 seconds on the phone speaker and about 0.5 seconds through Bluetooth earbuds in our measurements. That is fine for music; with video, lips are visibly out of sync over Bluetooth.
+• Phone sound → PC has no noticeable delay.
+• Phone calls, and apps that do not allow their sound to be captured, are not sent to the PC.
+• Sound quality over Bluetooth depends on your headphones and the codec they use with the phone.
+
+PERMISSIONS, IN PLAIN WORDS
+• "Record or cast your screen" and "Record audio" are asked only for "Phone sound → PC". This is the only way Android lets an app pick up the sound that other apps play. AudioBridge takes that sound only. It does not record the screen and it never uses the microphone.
+• Notifications: for the notification that shows a session is running.
+• Network access: to talk to your PC on the local network.
+
+PRIVACY
+• No account, no ads, no analytics.
+• There is no server. Sound travels only between your phone and your PC on your local network, and it is encrypted on the way (X25519 key exchange, AES-256-GCM).
+• Nothing is recorded or saved: sound is played or sent as it arrives.
+• The developer receives no data from the app.
+
+REQUIREMENTS
+• Android 10 or newer.
+• A Windows PC running the AudioBridge companion app.
+• Both devices on the same local network (Wi-Fi; USB tethering also works).

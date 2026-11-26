@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Base theme for Compose activity. Uses the built-in Material Light theme
+         (API 21+, within our minSdk 29) so no extra library dependency is needed.
+         Compose handles all visual theming; this only sets window-level attributes. -->
+    <style name="Theme.AudioBridge" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">@android:color/transparent</item>
+    </style>
+</resources>

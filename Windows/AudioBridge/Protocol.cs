@@ -1,7 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.IO;
-using System.Security.Cryptography; // for simple CRC, but we'll implement CRC32
+using System.Security.Cryptography;
 
 namespace AudioBridge
 {
@@ -136,99 +136,18 @@ namespace AudioBridge
         // Static members of AudioPacket for easy access from Sender/Receiver without new files.
         // All per protocol.md v2. Handshake raw 34B on stream (LE type + 32B pub). Client sends first.
 
-        public static (byte[] pubKey32, ECDiffieHellman ecdh) GenerateX25519KeyPair()
+        /// <summary>Generates an ephemeral X25519 keypair (managed implementation, see X25519.cs).</summary>
+        public static (byte[] pubKey32, byte[] privKey32) GenerateX25519KeyPair()
         {
-            Exception? lastEx = null;
-
-            // Helper to build a robust X25519 ECCurve.
-            // On some Insider / dev Windows builds (like 26200), the simple CreateFrom* methods
-            // fail with "Oid.FriendlyName or Oid.Value property must be set".
-            // Using CreateFromOid with an Oid that has both Value and FriendlyName set usually works.
-            ECCurve CreateX25519Curve()
-            {
-                try
-                {
-                    return ECCurve.CreateFromFriendlyName("X25519");
-                }
-                catch
-                {
-                    // Explicit Oid with both properties set bypasses validation bugs in certain Windows CNG + .NET combos.
-                    var oid = new Oid(value: "1.3.101.110", friendlyName: "X25519");
-                    return ECCurve.CreateFromOid(oid);
-                }
-            }
-
-            // Strategy 1: parameterless Create + GenerateKey (most reliable on modern Windows)
-            try
-            {
-                var ecdh = ECDiffieHellman.Create();
-                var curve = CreateX25519Curve();
-                ecdh.GenerateKey(curve);
-                var pubParams = ecdh.ExportParameters(false);
-                byte[] pub = pubParams.Q.X ?? throw new CryptographicException("X25519 public key export returned null Q.X");
-                if (pub.Length != 32)
-                    throw new CryptographicException($"Unexpected X25519 pubkey length {pub.Length}");
-                return (pub, ecdh);
-            }
-            catch (Exception ex) { lastEx = ex; }
-
-            // Strategy 2: direct ECDiffieHellman.Create(curve) using the robust curve
-            try
-            {
-                var curve = CreateX25519Curve();
-                var ecdh = ECDiffieHellman.Create(curve);
-                var pubParams = ecdh.ExportParameters(false);
-                byte[] pub = pubParams.Q.X ?? throw new CryptographicException("X25519 public key export returned null Q.X");
-                if (pub.Length != 32)
-                    throw new CryptographicException($"Unexpected X25519 pubkey length {pub.Length}");
-                return (pub, ecdh);
-            }
-            catch (Exception ex) { lastEx = ex; }
-
-            // Strategy 3: fallback using raw OID via CreateFromOid (in case friendly name path has issues)
-            try
-            {
-                var ecdh = ECDiffieHellman.Create();
-                var oid = new Oid(value: "1.3.101.110", friendlyName: "X25519");
-                var curve = ECCurve.CreateFromOid(oid);
-                ecdh.GenerateKey(curve);
-                var pubParams = ecdh.ExportParameters(false);
-                byte[] pub = pubParams.Q.X ?? throw new CryptographicException("X25519 public key export returned null Q.X");
-                if (pub.Length != 32)
-                    throw new CryptographicException($"Unexpected X25519 pubkey length {pub.Length}");
-                return (pub, ecdh);
-            }
-            catch (Exception ex) { lastEx = ex; }
-
-            // All strategies failed - rich diagnostics.
-            string os = Environment.OSVersion.ToString();
-            string framework = System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription;
-            bool fips = false;
-            try { fips = System.Security.Cryptography.CryptoConfig.AllowOnlyFipsAlgorithms; } catch { }
-            string fipsMsg = fips ? " (FIPS mode is ENABLED - this often blocks X25519)" : "";
-
-            throw new CryptographicException(
-                $"Failed to generate X25519 keypair for v2 handshake after multiple strategies. " +
-                $"OS: {os}, .NET: {framework}{fipsMsg}. " +
-                "X25519 requires Windows 10 1607+ / Windows 11 with current updates. " +
-                "Corporate machines often have FIPS or restricted CNG providers. " +
-                "Disable FIPS if enabled (secpol.msc or registry), install all Windows updates, or try on a standard Win11 PC. " +
-                $"Last inner error: {lastEx?.Message}",
-                lastEx);
+            byte[] priv = X25519.GeneratePrivateKey();
+            return (X25519.GetPublicKey(priv), priv);
         }
 
-        public static byte[] DeriveX25519Shared(ECDiffieHellman localEcdh, byte[] peerPub32)
+        public static byte[] DeriveX25519Shared(byte[] myPriv32, byte[] peerPub32)
         {
             if (peerPub32 == null || peerPub32.Length != 32)
                 throw new CryptographicException("Invalid peer X25519 pubkey");
-            var curve = ECCurve.CreateFromValue("1.3.101.110");
-            var peerParams = new ECParameters
-            {
-                Curve = curve,
-                Q = new ECPoint { X = peerPub32, Y = Array.Empty<byte>() }
-            };
-            using var peerEcdh = ECDiffieHellman.Create(peerParams);
-            return localEcdh.DeriveRawSecretAgreement(peerEcdh.PublicKey);
+            return X25519.SharedSecret(myPriv32, peerPub32);
         }
 
         public static (byte[] aesKey32, byte[] baseNonce12) DeriveSessionKeys(byte[] sharedSecret)
@@ -242,6 +161,27 @@ namespace AudioBridge
             Array.Copy(okm, 0, key, 0, 32);
             Array.Copy(okm, 32, nonce, 0, 12);
             return (key, nonce);
+        }
+
+        /// <summary>HKDF-SHA256 (RFC 5869) with a text salt.</summary>
+        public static byte[] Hkdf(byte[] ikm, string salt, byte[] info, int length) =>
+            HKDF.DeriveKey(HashAlgorithmName.SHA256, ikm, length, System.Text.Encoding.UTF8.GetBytes(salt), info);
+
+        /// <summary>HMAC-SHA256 over the parts, concatenated.</summary>
+        public static byte[] Hmac(byte[] key, params byte[][] parts) => HMACSHA256.HashData(key, Concat(parts));
+
+        public static byte[] Concat(params byte[][] parts)
+        {
+            int total = 0;
+            foreach (var p in parts) total += p.Length;
+            byte[] all = new byte[total];
+            int offset = 0;
+            foreach (var p in parts)
+            {
+                Buffer.BlockCopy(p, 0, all, offset, p.Length);
+                offset += p.Length;
+            }
+            return all;
         }
 
         public static byte[] DeriveNonce(byte[] baseNonce12, uint seq)

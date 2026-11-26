@@ -1,0 +1,30 @@
+# Windows build output
+Windows/**/bin/
+Windows/**/obj/
+Windows/**/binpublish/
+*.csproj.user
+
+# Android build output and machine-specific files
+Android/.gradle/
+Android/**/build/
+Android/local.properties
+Android/build-output.log
+
+# Ready-to-run builds are large; keep them out of git
+releases/
+
+# Signing keys for the Play release: never commit these (see docs/play-store.md)
+Android/keystore.properties
+*.jks
+*.keystore
+*.p12
+*.pfx
+upload_certificate.pem
+
+# Tooling scratch and early planning notes
+.claude/
+.superpowers/
+.visual-session.txt
+docs/superpowers/
+launch-visual-server.ps1
+visual-relay-options.html
