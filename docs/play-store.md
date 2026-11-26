@@ -10,7 +10,7 @@ also from general knowledge; the console is reorganised now and then, so search 
 if a path does not match.
 
 State of the project on that date: `applicationId = com.audiobridge`, `minSdk 29`,
-`compileSdk 34`, `targetSdk 34`, `versionCode 2`, `versionName "1.1"`, AGP 8.5.0, Kotlin 1.9.24,
+`compileSdk 34`, `targetSdk 34`, `versionCode 3`, `versionName "1.1.1"`, AGP 8.5.0, Kotlin 1.9.24,
 Gradle 8.9. SDK platforms installed on the build PC: `android-34` and `android-37.0` only.
 
 ## What is already in the repo

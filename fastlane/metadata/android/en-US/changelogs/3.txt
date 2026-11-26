@@ -1,0 +1,1 @@
+Fixed: while the PC was playing on the phone, the phone's own apps were silent.

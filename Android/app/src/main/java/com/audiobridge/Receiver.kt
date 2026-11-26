@@ -238,7 +238,9 @@ class Receiver(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .setFlags(AudioAttributes.FLAG_AUDIBILITY_ENFORCED)
+                    // Plain media, on purpose. FLAG_AUDIBILITY_ENFORCED would make this a
+                    // system stream (the camera-shutter kind) that outranks media: while it
+                    // plays, the phone moves its own apps' sound to the speaker and mutes it.
                     .build()
             )
             .setAudioFormat(
