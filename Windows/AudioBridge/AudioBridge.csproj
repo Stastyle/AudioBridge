@@ -8,7 +8,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <ApplicationHighDpiMode>SystemAware</ApplicationHighDpiMode>
 
-    <Version>1.1.1</Version>
+    <Version>1.1.2</Version>
     <Product>AudioBridge</Product>
     <Description>Play PC sound on your phone's headphones, or phone sound on your PC.</Description>
 

@@ -45,6 +45,8 @@ public sealed class Form1 : Form
     private readonly Label     _lblPaired = new();
     private readonly LinkLabel _lnkUnpair = new();
     private readonly LinkLabel _lnkGetApp = new();
+    private readonly LinkLabel _lnkUpdate = new();
+    private bool _checkingUpdate;
     private readonly ToolTip   _tips = new();
     private readonly System.Windows.Forms.Timer _uiTimer = new() { Interval = 1000 };
 
@@ -211,19 +213,27 @@ public sealed class Form1 : Form
         _chkMute.TabIndex = 4;
         _chkMute.CheckedChanged += (_, _) => OnMuteChanged();
 
-        _lnkDetails.SetBounds(L, 382, 200, 20);
+        _lnkDetails.SetBounds(L, 382, 150, 20);
         _lnkDetails.Text = "Connection details ▾";
         _lnkDetails.LinkBehavior = LinkBehavior.HoverUnderline;
         _lnkDetails.LinkColor = Palette.Accent;
         _lnkDetails.TabIndex = 5;
         _lnkDetails.LinkClicked += (_, _) => ToggleDetails();
 
-        _lnkGetApp.SetBounds(L + 240, 382, 200, 20);
+        _lnkUpdate.SetBounds(L + 150, 382, 140, 20);
+        _lnkUpdate.Text = "Check for updates";
+        _lnkUpdate.TextAlign = ContentAlignment.TopCenter;
+        _lnkUpdate.LinkBehavior = LinkBehavior.HoverUnderline;
+        _lnkUpdate.LinkColor = Palette.Accent;
+        _lnkUpdate.TabIndex = 6;
+        _lnkUpdate.LinkClicked += (_, _) => _ = CheckForUpdatesAsync();
+
+        _lnkGetApp.SetBounds(L + 290, 382, 150, 20);
         _lnkGetApp.Text = "Get the phone app";
         _lnkGetApp.TextAlign = ContentAlignment.TopRight;
         _lnkGetApp.LinkBehavior = LinkBehavior.HoverUnderline;
         _lnkGetApp.LinkColor = Palette.Accent;
-        _lnkGetApp.TabIndex = 6;
+        _lnkGetApp.TabIndex = 7;
         _lnkGetApp.LinkClicked += (_, _) => OpenDownloadPage();
 
         // ── details (collapsed by default) ──
@@ -286,9 +296,10 @@ public sealed class Form1 : Form
         Controls.AddRange(new Control[]
         {
             _dot, _lblHeadline, _lblDetail, _cardToPhone, _cardFromPhone, _btnStop, _pnlPair, separator,
-            _lblVolume, _trkGain, _lblGainPct, _chkMute, _lnkDetails, _lnkGetApp, _pnlDetails,
+            _lblVolume, _trkGain, _lblGainPct, _chkMute, _lnkDetails, _lnkUpdate, _lnkGetApp, _pnlDetails,
         });
 
+        _tips.SetToolTip(_lnkUpdate, $"This is version {Updater.Display(Updater.Current)}.");
         _tips.SetToolTip(_trkGain, "How loud this PC's sound is on the phone. You can also use the phone's volume keys.");
 
         _icoIdle      = Palette.MakeIcon(Palette.Idle, 32);
@@ -315,6 +326,7 @@ public sealed class Form1 : Form
         menu.Items.Add(_miStop);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Open AudioBridge", null, (_, _) => ShowWindow());
+        menu.Items.Add("Check for updates", null, (_, _) => { ShowWindow(); _ = CheckForUpdatesAsync(); });
         menu.Items.Add("Exit", null, (_, _) => ExitApp());
 
         _tray = new NotifyIcon
@@ -927,6 +939,92 @@ public sealed class Form1 : Form
             Log($"Couldn't open the browser ({ex.Message}). The phone app is at {DownloadUrl}");
             if (!_pnlDetails.Visible) ToggleDetails();
         }
+    }
+
+    // ── updates ───────────────────────────────────────────────────────────────
+
+    private async Task CheckForUpdatesAsync()
+    {
+        if (_checkingUpdate) return;
+        _checkingUpdate = true;
+        _lnkUpdate.Enabled = false;
+        _lnkUpdate.Text = "Checking…";
+        try
+        {
+            Updater.Release latest;
+            try
+            {
+                latest = await Updater.GetLatestAsync();
+            }
+            catch (Exception ex)
+            {
+                Log($"Update check failed: {ex.Message}");
+                if (MessageBox.Show(this,
+                        "AudioBridge couldn't check for updates. Is this PC online?\n\nOpen the download page instead?",
+                        "Check for updates", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes)
+                    OpenUrl(Updater.ReleasesPage);
+                return;
+            }
+
+            var current = Updater.Current;
+            if (latest.Version <= current)
+            {
+                MessageBox.Show(this, $"You have the latest version ({Updater.Display(current)}).",
+                    "Check for updates", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            if (latest.ExeUrl == null)
+            {
+                if (MessageBox.Show(this,
+                        $"Version {Updater.Display(latest.Version)} is out, but it has no Windows download yet.\n\nOpen the download page?",
+                        "Update available", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
+                    OpenUrl(Updater.ReleasesPage);
+                return;
+            }
+
+            string stops = _mode != Mode.Idle ? " Sound that is playing now stops for a moment." : "";
+            if (MessageBox.Show(this,
+                    $"AudioBridge {Updater.Display(latest.Version)} is available (you have {Updater.Display(current)}).\n\n" +
+                    $"Download and install it now? AudioBridge restarts by itself.{stops}",
+                    "Update available", MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes)
+                return;
+
+            _lnkUpdate.Text = "Downloading…";
+            string exe;
+            try
+            {
+                exe = await Updater.DownloadAndReplaceAsync(latest);
+            }
+            catch (Exception ex)
+            {
+                Log($"Update failed: {ex.Message}");
+                if (MessageBox.Show(this,
+                        $"The update couldn't be installed ({ex.Message}).\n\nOpen the download page to get it by hand?",
+                        "Update failed", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes)
+                    OpenUrl(Updater.ReleasesPage);
+                return;
+            }
+
+            Log($"Updated to {Updater.Display(latest.Version)}. Restarting…");
+            Updater.StartUpdated(exe);
+            ExitApp();
+        }
+        finally
+        {
+            _checkingUpdate = false;
+            if (!IsDisposed)
+            {
+                _lnkUpdate.Text = "Check for updates";
+                _lnkUpdate.Enabled = true;
+            }
+        }
+    }
+
+    private void OpenUrl(string url)
+    {
+        try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
+        catch (Exception ex) { Log($"Couldn't open the browser ({ex.Message}): {url}"); }
     }
 
     // ── settings and small handlers ───────────────────────────────────────────

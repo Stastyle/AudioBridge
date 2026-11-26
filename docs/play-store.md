@@ -122,6 +122,17 @@ Both were done on 26 November 2026:
 2. **Pairing and direction following.** The store listing and `PRIVACY.md` were re-read against
    the finished features and corrected.
 
+Still open:
+
+- [ ] **"Check for updates" and `REQUEST_INSTALL_PACKAGES`.** Added after the list above. The
+      app downloads `AudioBridge.apk` from GitHub Releases and hands it to Android's installer,
+      which needs `REQUEST_INSTALL_PACKAGES` in the manifest. Play's Device and Network Abuse
+      policy forbids an app from updating itself outside Play, and that permission is restricted.
+      A copy installed from Play never self-updates (`Updater.installedFromPlay` opens the Play
+      listing instead), but the permission is still in the bundle. Before uploading, either remove
+      the permission and the FileProvider from the Play build (for example with a `play` product
+      flavor), or be ready to justify it in the Play Console declaration.
+
 ### 1.4 Things only you can supply
 
 - [ ] The **privacy policy URL** for the Play Console field: the GitHub page above works as long

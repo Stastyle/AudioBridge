@@ -68,6 +68,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 
 // Same wording as the Windows app, so each side's instructions can name the other side's button.
 private const val TO_PHONE_TITLE = "PC sound → Phone"
@@ -86,6 +88,11 @@ class MainActivity : ComponentActivity() {
     private var showSendExplainer by mutableStateOf(false)
     private var showForgetConfirm by mutableStateOf(false)
     private var routeVersion by mutableIntStateOf(0) // bumped to re-read the output device list
+
+    // "Check for updates"
+    private var updateBusy by mutableStateOf(false)
+    private var updateStatus by mutableStateOf<String?>(null)
+    private var updateOffer by mutableStateOf<Updater.Release?>(null)
 
     /** True while the capture being set up only follows a choice made on the PC. */
     private var sendFollowsPc = false
@@ -171,7 +178,29 @@ class MainActivity : ComponentActivity() {
                         outputIsAutomatic = svc?.isOutputDeviceManual() != true,
                         onOutputAutomatic = { svc?.clearManualDeviceSelection(); routeVersion++ },
                         onOutputSelected = { index -> devices.getOrNull(index)?.let { svc?.setOutputDevice(it) }; routeVersion++ },
+                        updateBusy = updateBusy,
+                        updateStatus = updateStatus,
+                        onCheckUpdates = { checkForUpdates() },
                     )
+
+                    updateOffer?.let { offer ->
+                        AlertDialog(
+                            onDismissRequest = { updateOffer = null },
+                            title = { Text("Update available") },
+                            text = {
+                                Text(
+                                    "AudioBridge ${offer.version} is available (you have ${Updater.currentVersion(this@MainActivity)}).\n\n" +
+                                        "It is downloaded from GitHub, then Android asks you to confirm the install."
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(onClick = { updateOffer = null; installUpdate(offer) }) { Text("Update") }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { updateOffer = null }) { Text("Not now") }
+                            },
+                        )
+                    }
 
                     if (showForgetConfirm) {
                         AlertDialog(
@@ -288,6 +317,57 @@ class MainActivity : ComponentActivity() {
         notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
 
+    // ── Updates ───────────────────────────────────────────────────────────────────
+
+    private fun checkForUpdates() {
+        if (updateBusy) return
+        updateBusy = true
+        updateStatus = "Checking for updates…"
+        lifecycleScope.launch {
+            try {
+                val latest = Updater.fetchLatest()
+                val current = Updater.currentVersion(this@MainActivity)
+                when {
+                    !Updater.isNewer(latest.version, current) ->
+                        updateStatus = "You have the latest version ($current)."
+                    Updater.installedFromPlay(this@MainActivity) -> {
+                        updateStatus = "Version ${latest.version} is available on Google Play."
+                        runCatching { startActivity(Updater.playListingIntent(this@MainActivity)) }
+                    }
+                    latest.apkUrl == null -> {
+                        updateStatus = "Version ${latest.version} is out, but has no Android download yet."
+                    }
+                    else -> {
+                        updateStatus = null
+                        updateOffer = latest
+                    }
+                }
+            } catch (e: Exception) {
+                updateStatus = "Couldn't check for updates. Is the phone online?"
+            } finally {
+                updateBusy = false
+            }
+        }
+    }
+
+    private fun installUpdate(release: Updater.Release) {
+        if (updateBusy) return
+        updateBusy = true
+        updateStatus = "Downloading ${release.version}…"
+        lifecycleScope.launch {
+            try {
+                val intent = Updater.download(this@MainActivity, release)
+                updateStatus = null
+                startActivity(intent)
+            } catch (e: Exception) {
+                updateStatus = "The update couldn't be downloaded (${e.message}). " +
+                    "You can get it from ${Updater.RELEASES_PAGE}"
+            } finally {
+                updateBusy = false
+            }
+        }
+    }
+
     private fun deviceLabel(d: AudioDeviceInfo): String {
         val kind = when (d.type) {
             AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "phone speaker"
@@ -338,6 +418,9 @@ private fun AudioBridgeScreen(
     outputIsAutomatic: Boolean,
     onOutputAutomatic: () -> Unit,
     onOutputSelected: (Int) -> Unit,
+    updateBusy: Boolean,
+    updateStatus: String?,
+    onCheckUpdates: () -> Unit,
 ) {
     val pcLabel = state.pcName.ifBlank { "the PC" }
 
@@ -433,6 +516,8 @@ private fun AudioBridgeScreen(
         }
         if (state.pairedPcs.isEmpty()) {
             Button(onClick = onStartPairing, modifier = Modifier.fillMaxWidth()) { Text("Pair with a PC") }
+            Spacer(Modifier.height(16.dp))
+            FooterLinks(updateBusy, updateStatus, onCheckUpdates)
             return@Column
         }
 
@@ -519,9 +604,25 @@ private fun AudioBridgeScreen(
                 Spacer(Modifier.width(8.dp))
                 TextButton(onClick = onForgetPcs) { Text("Forget paired PCs") }
             }
-            val uriHandler = LocalUriHandler.current
-            TextButton(onClick = { runCatching { uriHandler.openUri(PRIVACY_URL) } }) { Text("Privacy policy") }
+            FooterLinks(updateBusy, updateStatus, onCheckUpdates)
         }
+    }
+}
+
+@Composable
+private fun FooterLinks(updateBusy: Boolean, updateStatus: String?, onCheckUpdates: () -> Unit) {
+    val uriHandler = LocalUriHandler.current
+    Row {
+        TextButton(onClick = onCheckUpdates, enabled = !updateBusy) { Text("Check for updates") }
+        Spacer(Modifier.width(8.dp))
+        TextButton(onClick = { runCatching { uriHandler.openUri(PRIVACY_URL) } }) { Text("Privacy policy") }
+    }
+    if (updateStatus != null) {
+        Text(
+            updateStatus,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 
